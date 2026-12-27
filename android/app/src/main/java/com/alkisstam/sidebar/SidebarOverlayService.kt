@@ -207,7 +207,7 @@ class SidebarOverlayService : Service() {
         appLoadExecutor.shutdown()
         runCatching { unregisterReceiver(screenReceiver) }
         torchCameraId?.let { runCatching { cameraManager?.unregisterTorchCallback(torchCallback) } }
-        Handler(Looper.getMainLooper()).post {
+        val teardown = Runnable {
             handleView?.let { runCatching { wm.removeView(it) } }
             handleViewAlt?.let { runCatching { wm.removeView(it) } }
             panelView?.let { runCatching { wm.removeView(it) } }
@@ -230,6 +230,7 @@ class SidebarOverlayService : Service() {
             freeformGhostViews.values.toList().forEach { runCatching { wm.removeView(it) } }
             freeformGhostViews.clear()
         }
+        if (Looper.myLooper() == Looper.getMainLooper()) teardown.run() else Handler(Looper.getMainLooper()).post(teardown)
         chromePollHandler.removeCallbacks(chromePollRunnable)
         Shizuku.removeBinderReceivedListener(restoreOnShizukuBinder)
     }
@@ -1937,8 +1938,8 @@ class SidebarOverlayService : Service() {
         })
         bar.addView(chromeIconButton("\ue5d0", "Fullscreen") {
                 val component = freeformComponents[taskId]
-                removeFreeformChrome(taskId)
                 runFreeformTaskCommand("unpin", taskId) { _, _, _ ->
+                    Handler(Looper.getMainLooper()).post { removeFreeformChrome(taskId) }
                     runCatching {
                         if (component != null) {
                             Shizuku.newProcess(arrayOf("am", "start", "--windowingMode", "1", "-n", component), null, null).waitFor()
@@ -2242,7 +2243,12 @@ class SidebarOverlayService : Service() {
                 Log.i(TAG, "Fuwari minimized taskId=$taskId")
             }
         }
-        if (freeformTitles.isEmpty()) chromePollHandler.removeCallbacks(chromePollRunnable)
+        if (freeformTitles.isEmpty() && freeformHiddenTasks.isNotEmpty()) {
+            chromePollHandler.removeCallbacks(chromePollRunnable)
+            chromePollHandler.postDelayed(chromePollRunnable, 2000)
+        } else if (freeformTitles.isEmpty()) {
+            chromePollHandler.removeCallbacks(chromePollRunnable)
+        }
     }
 
     private fun restoreMinimizedFreeformWindow(taskId: Int) {
@@ -2263,6 +2269,10 @@ class SidebarOverlayService : Service() {
                 freeformMinimizedIcons.remove(taskId)?.let { runCatching { wm.removeView(it) } }
                 freeformMinimizedIconParams.remove(taskId)
                 freeformMinimizedBounds.remove(taskId)
+                if (freeformTitles.isEmpty() && freeformHiddenTasks.isNotEmpty()) {
+                    chromePollHandler.removeCallbacks(chromePollRunnable)
+                    chromePollHandler.postDelayed(chromePollRunnable, 2000)
+                }
                 Log.i(TAG, "Fuwari restored taskId=$taskId")
                 val pkg = freeformComponents[taskId]?.substringBefore('/') ?: return@post
                 attachFreeformChrome(taskId, pkg, bounds)
