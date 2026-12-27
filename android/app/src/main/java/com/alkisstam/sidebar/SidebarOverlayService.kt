@@ -123,7 +123,10 @@ class SidebarOverlayService : Service() {
     private val chromePollRunnable  = object : Runnable {
         override fun run() {
             pollFreeformTasks()
-            if (freeformTitles.isNotEmpty()) chromePollHandler.postDelayed(this, 2000)
+            if (freeformTitles.isNotEmpty() || freeformHiddenTasks.isNotEmpty()) {
+                chromePollHandler.removeCallbacks(this)
+                chromePollHandler.postDelayed(this, 2000)
+            }
         }
     }
 
@@ -212,8 +215,20 @@ class SidebarOverlayService : Service() {
             allAppsView?.let { runCatching { wm.removeView(it) } }
             allAppsDismissOverlay?.let { runCatching { wm.removeView(it) } }
             contextMenuView?.let { runCatching { wm.removeView(it) } }
-            freeformHiddenTasks.toList().forEach { runFreeformTaskCommand("show", it) }
+            freeformHiddenTasks.toList().forEach { taskId ->
+                if (!runFreeformTaskCommandBlocking("show", taskId)) {
+                    Log.e(TAG, "Fuwari failed to restore hidden task during shutdown taskId=$taskId")
+                }
+            }
+            freeformHiddenTasks.clear()
             freeformTitles.keys.toList().forEach { removeFreeformChrome(it) }
+            freeformMinimizedIcons.values.toList().forEach { runCatching { wm.removeView(it) } }
+            freeformMinimizedIcons.clear()
+            freeformMinimizedIconParams.clear()
+            freeformMinimizedBounds.clear()
+            freeformMinimizedAppNames.clear()
+            freeformGhostViews.values.toList().forEach { runCatching { wm.removeView(it) } }
+            freeformGhostViews.clear()
         }
         chromePollHandler.removeCallbacks(chromePollRunnable)
         Shizuku.removeBinderReceivedListener(restoreOnShizukuBinder)
@@ -1739,7 +1754,26 @@ class SidebarOverlayService : Service() {
 
     // Main thread only: freeformTitles is not thread-safe.
     private fun restoreIfNoFreeformWindows() {
-        if (freeformTitles.isEmpty()) Thread { restoreFreeformSettings() }.start()
+        if (freeformTitles.isEmpty() && freeformHiddenTasks.isEmpty()) Thread { restoreFreeformSettings() }.start()
+    }
+
+    private fun findTaskForPackage(pkg: String): Triple<Int, Int, Rect>? = try {
+        val process = Shizuku.newProcess(arrayOf("am", "stack", "list"), null, null)
+        val output = process.inputStream.bufferedReader().readText()
+        process.waitFor()
+        val blocks = output.split(Regex("(?=RootTask id=)"))
+        for (block in blocks) {
+            if (!block.contains("mWindowingMode=freeform")) continue
+            val line = block.lines().firstOrNull { it.contains("taskId=") && it.contains(pkg) } ?: continue
+            val id = Regex("""taskId=(\d+)""").find(line)?.groupValues?.get(1)?.toInt() ?: continue
+            val root = Regex("""RootTask id=(\d+)""").find(block)?.groupValues?.get(1)?.toInt() ?: id
+            val b = Regex("""bounds=\[(\d+),(\d+)\]\[(\d+),(\d+)\]""").find(line) ?: continue
+            Triple(id, root, Rect(b.groupValues[1].toInt(), b.groupValues[2].toInt(), b.groupValues[3].toInt(), b.groupValues[4].toInt()))
+        }
+        null
+    } catch (e: Exception) {
+        Log.w(TAG, "Could not find existing task for $pkg: ${e.message}")
+        null
     }
 
     private fun tryShizukuFreeformLaunch(intent: Intent, onFailed: () -> Unit): Boolean {
@@ -1759,6 +1793,16 @@ class SidebarOverlayService : Service() {
                 return false
             }
             Log.d(TAG, "Shizuku: launching $component in freeform")
+            findTaskForPackage(pkg)?.let { (taskId, rootTaskId, bounds) ->
+                if (freeformHiddenTasks.contains(taskId)) {
+                    Handler(Looper.getMainLooper()).post {
+                        freeformComponents[taskId] = component
+                        freeformRootTasks[taskId] = rootTaskId
+                        restoreMinimizedFreeformWindow(taskId)
+                    }
+                    return true
+                }
+            }
             Thread {
                 try {
                     enableFreeformSettings()
@@ -1787,7 +1831,11 @@ class SidebarOverlayService : Service() {
                             Handler(Looper.getMainLooper()).post {
                                 freeformComponents[taskId] = component
                                 freeformRootTasks[taskId] = rootTaskId
-                                attachFreeformChrome(taskId, pkg, bounds)
+                                if (freeformHiddenTasks.contains(taskId)) {
+                                    restoreMinimizedFreeformWindow(taskId)
+                                } else {
+                                    attachFreeformChrome(taskId, pkg, bounds)
+                                }
                             }
                         } else {
                             Handler(Looper.getMainLooper()).post { restoreIfNoFreeformWindows() }
@@ -1890,13 +1938,13 @@ class SidebarOverlayService : Service() {
         bar.addView(chromeIconButton("\ue5d0", "Fullscreen") {
                 val component = freeformComponents[taskId]
                 removeFreeformChrome(taskId)
-                Thread {
+                runFreeformTaskCommand("unpin", taskId) { _, _, _ ->
                     runCatching {
                         if (component != null) {
                             Shizuku.newProcess(arrayOf("am", "start", "--windowingMode", "1", "-n", component), null, null).waitFor()
                         }
-                    }
-                }.start()
+                    }.onFailure { Log.e(TAG, "Fuwari fullscreen launch failed taskId=$taskId", it) }
+                }
         })
         bar.addView(chromeIconButton("\ue5cd", "Close") {
                 val rootTaskId = freeformRootTasks[taskId] ?: taskId
@@ -1996,10 +2044,6 @@ class SidebarOverlayService : Service() {
             when (ev.action) {
                 MotionEvent.ACTION_DOWN -> {
                     rX = ev.rawX; rY = ev.rawY
-                    val b = freeformBounds[taskId] ?: return@setOnTouchListener false; rR = b.right; rB = b.bottom; true
-                }
-                MotionEvent.ACTION_DOWN -> {
-                    rX = ev.rawX; rY = ev.rawY
                     val b = freeformBounds[taskId] ?: return@setOnTouchListener false
                     rR = b.right; rB = b.bottom
                     val ghost = View(this).apply {
@@ -2069,10 +2113,26 @@ class SidebarOverlayService : Service() {
         freeformResizeParams[taskId] = rp
         freeformBounds[taskId]       = bounds
         if (freeformTitles.size == 1) {
+            chromePollHandler.removeCallbacks(chromePollRunnable)
             chromePollHandler.postDelayed(chromePollRunnable, 2000)
             // Enable desktop mode globally as a fallback; keeps freeform tasks alive
             // when a fullscreen app takes focus (moveToDesktop per-task may not exist on all builds).
             Thread { runCatching { Shizuku.newProcess(arrayOf("wm", "shell", "desktopmode", "active", "1"), null, null).waitFor() } }.start()
+        }
+    }
+
+    private fun runFreeformTaskCommandBlocking(action: String, taskId: Int): Boolean {
+        var success = false
+        val completion = java.util.concurrent.CountDownLatch(1)
+        runFreeformTaskCommand(action, taskId) { exit, _, _ ->
+            success = exit == 0
+            completion.countDown()
+        }
+        return try {
+            completion.await(5, java.util.concurrent.TimeUnit.SECONDS) && success
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
         }
     }
 
@@ -2105,6 +2165,8 @@ class SidebarOverlayService : Service() {
     private fun minimizeFreeformWindow(taskId: Int) {
         val bounds = freeformBounds[taskId]?.let(::Rect) ?: return
         if (!freeformHiddenTasks.add(taskId)) return
+        chromePollHandler.removeCallbacks(chromePollRunnable)
+        chromePollHandler.postDelayed(chromePollRunnable, 2000)
         freeformMinimizedBounds[taskId] = bounds
         freeformMinimizedAppNames[taskId] = freeformTitles[taskId]?.let { view ->
             (view as? LinearLayout)?.let { bar ->
@@ -2184,9 +2246,18 @@ class SidebarOverlayService : Service() {
     }
 
     private fun restoreMinimizedFreeformWindow(taskId: Int) {
-        val bounds = freeformMinimizedBounds[taskId] ?: return
+        val bounds = freeformMinimizedBounds[taskId] ?: run {
+            if (!runCatching { findFreeformTaskBounds(taskId) != null }.getOrDefault(false)) {
+                removeFreeformChrome(taskId)
+            }
+            return
+        }
         runFreeformTaskCommand("show", taskId) { exit, _, _ ->
-            if (exit != 0) return@runFreeformTaskCommand
+            if (exit != 0) {
+                val taskStillExists = runCatching { findFreeformTaskBounds(taskId) != null }.getOrDefault(false)
+                if (!taskStillExists) Handler(Looper.getMainLooper()).post { removeFreeformChrome(taskId) }
+                return@runFreeformTaskCommand
+            }
             Handler(Looper.getMainLooper()).post {
                 freeformHiddenTasks.remove(taskId)
                 freeformMinimizedIcons.remove(taskId)?.let { runCatching { wm.removeView(it) } }
@@ -2223,13 +2294,14 @@ class SidebarOverlayService : Service() {
             chromePollHandler.removeCallbacks(chromePollRunnable)
             Thread { restoreFreeformSettings() }.start()
         } else if (freeformTitles.isNotEmpty()) {
+            chromePollHandler.removeCallbacks(chromePollRunnable)
             chromePollHandler.postDelayed(chromePollRunnable, 2000)
         }
     }
 
     private fun pollFreeformTasks() {
-        if (freeformTitles.isEmpty()) return
-        val ids = freeformTitles.keys.toList()
+        val ids = (freeformTitles.keys + freeformHiddenTasks).toSet().toList()
+        if (ids.isEmpty()) return
         val bounds = ids.mapNotNull { id -> freeformBounds[id]?.let { id to Rect(it) } }.toMap()
         Thread {
             try {
@@ -2241,8 +2313,8 @@ class SidebarOverlayService : Service() {
                 for (id in ids) {
                     val line = output.lines().firstOrNull { Regex("""taskId=$id\b""").containsMatchIn(it) }
                     if (line == null) gone.add(id)
-                    else if (!line.contains("visible=false")) freeformBehindTasks.remove(id)
-                    else if (freeformBehindTasks.add(id)) behind.add(id)
+                    else if (!freeformHiddenTasks.contains(id) && !line.contains("visible=false")) freeformBehindTasks.remove(id)
+                    else if (!freeformHiddenTasks.contains(id) && freeformBehindTasks.add(id)) behind.add(id)
                 }
                 freeformBehindTasks.removeAll(gone.toSet())
                 if (gone.isNotEmpty()) Handler(Looper.getMainLooper()).post { gone.forEach { removeFreeformChrome(it) } }
