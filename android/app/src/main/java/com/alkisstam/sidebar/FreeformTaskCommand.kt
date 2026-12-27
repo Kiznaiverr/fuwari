@@ -5,6 +5,19 @@ import android.util.Log
 object FreeformTaskCommand {
     @JvmStatic
     fun main(args: Array<String>) {
+        if (args.contentEquals(arrayOf("serve"))) {
+            System.`in`.bufferedReader().forEachLine { line ->
+                val parts = line.split(' ')
+                try {
+                    run(parts.toTypedArray())
+                } catch (e: Exception) {
+                    Log.e("Fuwari", "Freeform task command failed", e)
+                    println("FUWARI_ERROR ${parts.getOrNull(0)} ${parts.getOrNull(1)} ${e.message?.replace('\n', ' ')}")
+                    System.out.flush()
+                }
+            }
+            return
+        }
         try {
             run(args)
         } catch (e: Exception) {
@@ -52,14 +65,8 @@ object FreeformTaskCommand {
             }
         }
         val organizer = Class.forName("android.window.WindowOrganizer").getDeclaredConstructor().newInstance()
-        val beforeApply = android.os.SystemClock.elapsedRealtime()
-        Log.i("Fuwari", "applyTransaction start action=$action taskId=$taskId elapsedMs=$beforeApply")
-        try {
-            invoke(organizer, "applyTransaction", transaction)
-        } finally {
-            val afterApply = android.os.SystemClock.elapsedRealtime()
-            Log.i("Fuwari", "applyTransaction end action=$action taskId=$taskId elapsedMs=$afterApply durationMs=${afterApply - beforeApply}")
-        }
-        println("Fuwari: action=$action taskId=$taskId applied")
+        invoke(organizer, "applyTransaction", transaction)
+        println("FUWARI_APPLIED $action $taskId")
+        System.out.flush()
     }
 }
