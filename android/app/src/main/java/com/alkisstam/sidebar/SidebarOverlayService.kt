@@ -107,6 +107,11 @@ class SidebarOverlayService : Service() {
     private val freeformRootTasks   = mutableMapOf<Int, Int>()
     // Tasks already re-pinned after going behind; touched only from poll threads.
     private val freeformBehindTasks = ConcurrentHashMap.newKeySet<Int>()
+    private val freeformHiddenTasks = ConcurrentHashMap.newKeySet<Int>()
+    private val freeformMinimizedBounds = mutableMapOf<Int, Rect>()
+    private val freeformMinimizedIcons = mutableMapOf<Int, View>()
+    private val freeformMinimizedIconParams = mutableMapOf<Int, WindowManager.LayoutParams>()
+    private val freeformGhostViews = mutableMapOf<Int, View>()
     // Restores flags left on if the process died while a freeform window was open.
     private val restoreOnShizukuBinder = Shizuku.OnBinderReceivedListener {
         if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
@@ -206,6 +211,7 @@ class SidebarOverlayService : Service() {
             allAppsView?.let { runCatching { wm.removeView(it) } }
             allAppsDismissOverlay?.let { runCatching { wm.removeView(it) } }
             contextMenuView?.let { runCatching { wm.removeView(it) } }
+            freeformHiddenTasks.toList().forEach { runFreeformTaskCommand("show", it) }
             freeformTitles.keys.toList().forEach { removeFreeformChrome(it) }
         }
         chromePollHandler.removeCallbacks(chromePollRunnable)
@@ -1776,11 +1782,7 @@ class SidebarOverlayService : Service() {
                         if (taskInfo != null) {
                             val (taskId, rootTaskId, bounds) = taskInfo
                             Shizuku.newProcess(arrayOf("am", "task", "resizeable", "$taskId", "2"), null, null).waitFor()
-                            // Move into desktop windowing so tapping a background fullscreen app
-                            // just unfocuses this task rather than finishing its activity.
-                            runCatching {
-                                Shizuku.newProcess(arrayOf("wm", "shell", "desktopmode", "moveToDesktop", "$taskId"), null, null).waitFor()
-                            }.onFailure { Log.w(TAG, "desktopmode moveToDesktop unavailable: ${it.message}") }
+                            runFreeformTaskCommand("pin", taskId)
                             Handler(Looper.getMainLooper()).post {
                                 freeformComponents[taskId] = component
                                 freeformRootTasks[taskId] = rootTaskId
@@ -1822,6 +1824,18 @@ class SidebarOverlayService : Service() {
         }
         result
     } catch (e: Exception) { Log.w(TAG, "findFreeformTask: ${e.message}"); null }
+
+    private fun findFreeformTaskBounds(taskId: Int): Rect? = try {
+        val process = Shizuku.newProcess(arrayOf("am", "stack", "list"), null, null)
+        val output = process.inputStream.bufferedReader().readText()
+        process.waitFor()
+        val line = output.lines().firstOrNull { Regex("""taskId=$taskId\\b""").containsMatchIn(it) } ?: return null
+        val match = Regex("""bounds=\\[(\\d+),(\\d+)\\]\\[(\\d+),(\\d+)\\]""").find(line) ?: return null
+        Rect(match.groupValues[1].toInt(), match.groupValues[2].toInt(), match.groupValues[3].toInt(), match.groupValues[4].toInt())
+    } catch (e: Exception) {
+        Log.w(TAG, "Could not read task bounds for $taskId: ${e.message}")
+        null
+    }
 
     private fun attachFreeformChrome(taskId: Int, pkg: String, bounds: Rect) {
         if (freeformTitles.containsKey(taskId)) return
@@ -1869,6 +1883,9 @@ class SidebarOverlayService : Service() {
             maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
+        bar.addView(chromeIconButton("\ue9ba", "Minimize") {
+                minimizeFreeformWindow(taskId)
+        })
         bar.addView(chromeIconButton("\ue5d0", "Fullscreen") {
                 val component = freeformComponents[taskId]
                 removeFreeformChrome(taskId)
@@ -1901,26 +1918,49 @@ class SidebarOverlayService : Service() {
         bar.setOnTouchListener { _, ev ->
             when (ev.action) {
                 MotionEvent.ACTION_DOWN -> {
-                    Thread { runCatching { Shizuku.newProcess(
-                        arrayOf("wm", "shell", "desktopmode", "moveTaskToFront", "$taskId"),
-                        null, null).waitFor() } }.start()
+                    runFreeformTaskCommand("front", taskId)
                     dX = ev.rawX; dY = ev.rawY
-                    val b = freeformBounds[taskId] ?: bounds; dL = b.left; dT = b.top; true
+                    val b = freeformBounds[taskId] ?: bounds; dL = b.left; dT = b.top
+                    val ghost = View(this).apply {
+                        background = GradientDrawable().apply {
+                            setColor(Color.TRANSPARENT)
+                            setStroke(dp(2), cr.primary)
+                        }
+                    }
+                    val gp = WindowManager.LayoutParams(
+                        b.width(), b.height(), overlayType(),
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                        PixelFormat.TRANSLUCENT
+                    ).apply { gravity = Gravity.TOP or Gravity.START; x = b.left; y = b.top }
+                    wm.addView(ghost, gp)
+                    freeformGhostViews[taskId] = ghost
+                    true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (ev.rawX - dX).toInt(); val dy = (ev.rawY - dY).toInt()
-                    freeformTitleParams[taskId]?.let  { p -> p.x = dL + dx; p.y = dT - titleH + dy; runCatching { wm.updateViewLayout(bar, p) } }
-                    freeformResizeParams[taskId]?.let { p ->
-                        val b = freeformBounds[taskId] ?: return@let
-                        p.x = dL + dx + b.width() - resizeSz; p.y = dT + dy + b.height() - resizeSz
-                        freeformResizes[taskId]?.let { rv -> runCatching { wm.updateViewLayout(rv, p) } }
+                    val b = freeformBounds[taskId] ?: return@setOnTouchListener true
+                    val width = b.width(); val height = b.height()
+                    val left = (dL + dx).coerceIn(dp(8) - width, resources.displayMetrics.widthPixels - dp(8))
+                    val top = (dT + dy).coerceIn(dp(24), resources.displayMetrics.heightPixels - titleH)
+                    freeformGhostViews[taskId]?.let { ghost ->
+                        (ghost.layoutParams as? WindowManager.LayoutParams)?.let { p ->
+                            p.x = left; p.y = top
+                            runCatching { wm.updateViewLayout(ghost, p) }
+                        }
                     }
                     true
                 }
-                MotionEvent.ACTION_UP -> {
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     val dx = (ev.rawX - dX).toInt(); val dy = (ev.rawY - dY).toInt()
                     val b = freeformBounds[taskId] ?: return@setOnTouchListener true
-                    val nb = Rect(dL + dx, dT + dy, dL + dx + b.width(), dT + dy + b.height())
+                    val width = b.width(); val height = b.height()
+                    val left = (dL + dx).coerceIn(dp(8) - width, resources.displayMetrics.widthPixels - dp(8))
+                    val top = (dT + dy).coerceIn(dp(24), resources.displayMetrics.heightPixels - titleH)
+                    val nb = Rect(left, top, left + width, top + height)
+                    freeformGhostViews.remove(taskId)?.let { runCatching { wm.removeView(it) } }
                     freeformBounds[taskId] = nb
                     freeformTitleParams[taskId]?.let  { p -> p.x = nb.left; p.y = nb.top - titleH; runCatching { wm.updateViewLayout(bar, p) } }
                     freeformResizeParams[taskId]?.let { p ->
@@ -1957,21 +1997,65 @@ class SidebarOverlayService : Service() {
                     rX = ev.rawX; rY = ev.rawY
                     val b = freeformBounds[taskId] ?: return@setOnTouchListener false; rR = b.right; rB = b.bottom; true
                 }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = (ev.rawX - rX).toInt(); val dy = (ev.rawY - rY).toInt()
-                    freeformResizeParams[taskId]?.let { p -> p.x = rR + dx - resizeSz; p.y = rB + dy - resizeSz; runCatching { wm.updateViewLayout(rh, p) } }
+                MotionEvent.ACTION_DOWN -> {
+                    rX = ev.rawX; rY = ev.rawY
+                    val b = freeformBounds[taskId] ?: return@setOnTouchListener false
+                    rR = b.right; rB = b.bottom
+                    val ghost = View(this).apply {
+                        background = GradientDrawable().apply {
+                            setColor(Color.TRANSPARENT)
+                            setStroke(dp(2), cr.primary)
+                        }
+                    }
+                    val gp = WindowManager.LayoutParams(
+                        b.width(), b.height(), overlayType(),
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                        PixelFormat.TRANSLUCENT
+                    ).apply { gravity = Gravity.TOP or Gravity.START; x = b.left; y = b.top }
+                    wm.addView(ghost, gp)
+                    freeformGhostViews[taskId] = ghost
                     true
                 }
-                MotionEvent.ACTION_UP -> {
+                MotionEvent.ACTION_MOVE -> {
                     val dx = (ev.rawX - rX).toInt(); val dy = (ev.rawY - rY).toInt()
                     val b = freeformBounds[taskId] ?: return@setOnTouchListener true
                     val minPx = dp(220)
-                    val nb = Rect(b.left, b.top, maxOf(b.left + minPx, rR + dx), maxOf(b.top + minPx, rB + dy))
+                    val right = maxOf(b.left + minPx, rR + dx).coerceAtMost(resources.displayMetrics.widthPixels - dp(8))
+                    val bottom = maxOf(b.top + minPx, rB + dy).coerceAtMost(resources.displayMetrics.heightPixels - dp(8))
+                    freeformGhostViews[taskId]?.let { ghost ->
+                        (ghost.layoutParams as? WindowManager.LayoutParams)?.let { p ->
+                            p.width = right - b.left; p.height = bottom - b.top
+                            runCatching { wm.updateViewLayout(ghost, p) }
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val dx = (ev.rawX - rX).toInt(); val dy = (ev.rawY - rY).toInt()
+                    val b = freeformBounds[taskId] ?: return@setOnTouchListener true
+                    val minPx = dp(220)
+                    val right = maxOf(b.left + minPx, rR + dx).coerceAtMost(resources.displayMetrics.widthPixels - dp(8))
+                    val bottom = maxOf(b.top + minPx, rB + dy).coerceAtMost(resources.displayMetrics.heightPixels - dp(8))
+                    val nb = Rect(b.left, b.top, right, bottom)
+                    freeformGhostViews.remove(taskId)?.let { runCatching { wm.removeView(it) } }
                     freeformBounds[taskId] = nb
                     freeformTitleParams[taskId]?.let  { p -> p.width = nb.width(); p.x = nb.left; runCatching { wm.updateViewLayout(bar, p) } }
                     freeformResizeParams[taskId]?.let { p -> p.x = nb.right - resizeSz; p.y = nb.bottom - resizeSz; runCatching { wm.updateViewLayout(rh, p) } }
-                    Thread { runCatching { Shizuku.newProcess(arrayOf("am", "task", "resize", "$taskId",
-                        "${nb.left}", "${nb.top}", "${nb.right}", "${nb.bottom}"), null, null).waitFor() } }.start()
+                    Thread {
+                        runCatching { Shizuku.newProcess(arrayOf("am", "task", "resize", "$taskId",
+                            "${nb.left}", "${nb.top}", "${nb.right}", "${nb.bottom}"), null, null).waitFor() }
+                        val actual = findFreeformTaskBounds(taskId)
+                        Handler(Looper.getMainLooper()).post {
+                            actual?.let { rect ->
+                                freeformBounds[taskId] = rect
+                                freeformTitleParams[taskId]?.let { p -> p.width = rect.width(); p.x = rect.left; p.y = rect.top - titleH; runCatching { wm.updateViewLayout(bar, p) } }
+                                freeformResizeParams[taskId]?.let { p -> p.x = rect.right - resizeSz; p.y = rect.bottom - resizeSz; runCatching { wm.updateViewLayout(rh, p) } }
+                            }
+                        }
+                    }.start()
                     true
                 }
                 else -> false
@@ -1991,14 +2075,131 @@ class SidebarOverlayService : Service() {
         }
     }
 
+    private fun runFreeformTaskCommand(action: String, taskId: Int, onResult: (Int, String, String) -> Unit = { _, _, _ -> }) {
+        Thread {
+            var stdout = ""
+            var stderr = ""
+            var exitCode = -1
+            try {
+                val apkPath = applicationInfo.sourceDir
+                val process = Shizuku.newProcess(
+                    arrayOf("sh", "-c", "CLASSPATH='$apkPath' exec app_process /system/bin com.alkisstam.sidebar.FreeformTaskCommand $action $taskId"),
+                    null, null
+                )
+                val stdoutThread = Thread { stdout = process.inputStream.bufferedReader().readText() }
+                val stderrThread = Thread { stderr = process.errorStream.bufferedReader().readText() }
+                stdoutThread.start(); stderrThread.start()
+                exitCode = process.waitFor()
+                stdoutThread.join(); stderrThread.join()
+            } catch (e: Exception) {
+                stderr = e.toString()
+                Log.e(TAG, "Fuwari task command action=$action taskId=$taskId failed to start", e)
+            }
+            val output = "task command action=$action taskId=$taskId uid=${runCatching { Shizuku.getUid() }.getOrDefault(-1)} exit=$exitCode stdout='$stdout' stderr='$stderr'"
+            if (exitCode == 0) Log.i(TAG, output) else Log.e(TAG, output)
+            onResult(exitCode, stdout, stderr)
+        }.start()
+    }
+
+    private fun minimizeFreeformWindow(taskId: Int) {
+        if (!freeformHiddenTasks.add(taskId)) return
+        val bounds = freeformBounds[taskId]?.let(::Rect) ?: return
+        freeformMinimizedBounds[taskId] = bounds
+        val iconSize = dp(56)
+        val icon = FrameLayout(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(palette(pillPrefs()).roles.surfaceContainerHighest)
+            }
+            val appIcon = freeformComponents[taskId]?.substringBefore('/')?.let { pkg ->
+                runCatching { packageManager.getApplicationIcon(pkg) }.getOrNull()
+            }
+            addView(ImageView(this@SidebarOverlayService).apply {
+                setImageDrawable(appIcon)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+            }, FrameLayout.LayoutParams(dp(32), dp(32), Gravity.CENTER))
+            isClickable = true
+            setOnClickListener { restoreMinimizedFreeformWindow(taskId) }
+        }
+        val dm = resources.displayMetrics
+        val params = WindowManager.LayoutParams(
+            iconSize, iconSize, overlayType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = (dm.widthPixels - iconSize - dp(16)).coerceAtLeast(0)
+            y = dp(120) + freeformMinimizedIcons.size * (iconSize + dp(12))
+        }
+        wm.addView(icon, params)
+        freeformMinimizedIcons[taskId] = icon
+        freeformMinimizedIconParams[taskId] = params
+        var iconDownX = 0f; var iconDownY = 0f; var iconStartX = params.x; var iconStartY = params.y
+        icon.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    iconDownX = event.rawX; iconDownY = event.rawY
+                    iconStartX = params.x; iconStartY = params.y
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    params.x = (iconStartX + event.rawX - iconDownX).toInt().coerceIn(0, dm.widthPixels - iconSize)
+                    params.y = (iconStartY + event.rawY - iconDownY).toInt().coerceIn(dp(24), dm.heightPixels - iconSize)
+                    runCatching { wm.updateViewLayout(icon, params) }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (kotlin.math.abs(event.rawX - iconDownX) < dp(8) && kotlin.math.abs(event.rawY - iconDownY) < dp(8)) {
+                        restoreMinimizedFreeformWindow(taskId)
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+        freeformTitleParams[taskId]?.let { runCatching { wm.removeView(freeformTitles[taskId]) } }
+        freeformTitles.remove(taskId)
+        freeformTitleParams.remove(taskId)
+        freeformResizeParams[taskId]?.let { runCatching { wm.removeView(freeformResizes[taskId]) } }
+        freeformResizes.remove(taskId)
+        freeformResizeParams.remove(taskId)
+        runFreeformTaskCommand("hide", taskId) { exit, _, _ ->
+            if (exit != 0) Handler(Looper.getMainLooper()).post { restoreMinimizedFreeformWindow(taskId) }
+        }
+        if (freeformTitles.isEmpty()) chromePollHandler.removeCallbacks(chromePollRunnable)
+    }
+
+    private fun restoreMinimizedFreeformWindow(taskId: Int) {
+        val bounds = freeformMinimizedBounds[taskId] ?: return
+        runFreeformTaskCommand("show", taskId) { exit, _, _ ->
+            if (exit != 0) return@runFreeformTaskCommand
+            Handler(Looper.getMainLooper()).post {
+                freeformHiddenTasks.remove(taskId)
+                freeformMinimizedIcons.remove(taskId)?.let { runCatching { wm.removeView(it) } }
+                freeformMinimizedIconParams.remove(taskId)
+                freeformMinimizedBounds.remove(taskId)
+                val pkg = freeformComponents[taskId]?.substringBefore('/') ?: return@post
+                attachFreeformChrome(taskId, pkg, bounds)
+            }
+        }
+    }
+
     private fun removeFreeformChrome(taskId: Int) {
+        freeformMinimizedIcons.remove(taskId)?.let { runCatching { wm.removeView(it) } }
+        freeformMinimizedIconParams.remove(taskId)
+        freeformMinimizedBounds.remove(taskId)
+        freeformGhostViews.remove(taskId)?.let { runCatching { wm.removeView(it) } }
         freeformTitles.remove(taskId)?.let       { runCatching { wm.removeView(it) } }
         freeformResizes.remove(taskId)?.let      { runCatching { wm.removeView(it) } }
         freeformTitleParams.remove(taskId)
         freeformResizeParams.remove(taskId)
         freeformBounds.remove(taskId)
+        freeformMinimizedBounds.remove(taskId)
         freeformComponents.remove(taskId)
         freeformRootTasks.remove(taskId)
+        freeformHiddenTasks.remove(taskId)
         if (freeformTitles.isEmpty()) {
             chromePollHandler.removeCallbacks(chromePollRunnable)
             Thread { restoreFreeformSettings() }.start()

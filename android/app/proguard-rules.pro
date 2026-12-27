@@ -11,4 +11,7 @@
 -keep class com.swmansion.reanimated.** { *; }
 -keep class com.facebook.react.turbomodule.** { *; }
 
+# Invoked by Shizuku via app_process using its fully qualified name.
+-keep class com.alkisstam.sidebar.FreeformTaskCommand { *; }
+
 # Add any project specific keep options here:
