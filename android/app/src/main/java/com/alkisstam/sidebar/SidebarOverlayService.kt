@@ -2173,7 +2173,12 @@ class SidebarOverlayService : Service() {
         freeformResizes.remove(taskId)
         freeformResizeParams.remove(taskId)
         runFreeformTaskCommand("hide", taskId) { exit, _, _ ->
-            if (exit != 0) Handler(Looper.getMainLooper()).post { restoreMinimizedFreeformWindow(taskId) }
+            if (exit != 0) {
+                Log.e(TAG, "Fuwari minimize failed taskId=$taskId exit=$exit")
+                Handler(Looper.getMainLooper()).post { restoreMinimizedFreeformWindow(taskId) }
+            } else {
+                Log.i(TAG, "Fuwari minimized taskId=$taskId")
+            }
         }
         if (freeformTitles.isEmpty()) chromePollHandler.removeCallbacks(chromePollRunnable)
     }
@@ -2187,6 +2192,7 @@ class SidebarOverlayService : Service() {
                 freeformMinimizedIcons.remove(taskId)?.let { runCatching { wm.removeView(it) } }
                 freeformMinimizedIconParams.remove(taskId)
                 freeformMinimizedBounds.remove(taskId)
+                Log.i(TAG, "Fuwari restored taskId=$taskId")
                 val pkg = freeformComponents[taskId]?.substringBefore('/') ?: return@post
                 attachFreeformChrome(taskId, pkg, bounds)
                 val title = freeformMinimizedAppNames.remove(taskId) ?: return@post
