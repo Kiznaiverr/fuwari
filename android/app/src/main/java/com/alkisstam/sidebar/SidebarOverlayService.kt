@@ -1758,6 +1758,17 @@ class SidebarOverlayService : Service() {
         if (freeformTitles.isEmpty() && freeformHiddenTasks.isEmpty()) Thread { restoreFreeformSettings() }.start()
     }
 
+    private fun initialFreeformBounds(windowIndex: Int): Rect {
+        val dm = resources.displayMetrics
+        val margin = dp(8)
+        val width = minOf(dp(220), (dm.widthPixels - margin * 2).coerceAtLeast(1))
+        val height = minOf(dp(393), (dm.heightPixels - dp(48)).coerceAtLeast(1))
+        val stagger = dp(28) * windowIndex
+        val left = ((dm.widthPixels - width) / 2 + stagger).coerceIn(margin, (dm.widthPixels - width - margin).coerceAtLeast(margin))
+        val top = ((dm.heightPixels - height) / 2 + stagger).coerceIn(dp(24), (dm.heightPixels - height - dp(24)).coerceAtLeast(dp(24)))
+        return Rect(left, top, left + width, top + height)
+    }
+
     private fun findTaskForPackage(pkg: String): Triple<Int, Int, Rect>? = try {
         val process = Shizuku.newProcess(arrayOf("am", "stack", "list"), null, null)
         val output = process.inputStream.bufferedReader().readText()
@@ -1794,6 +1805,7 @@ class SidebarOverlayService : Service() {
                 return false
             }
             Log.d(TAG, "Shizuku: launching $component in freeform")
+            val initialBounds = initialFreeformBounds(freeformTitles.size + freeformHiddenTasks.size)
             findTaskForPackage(pkg)?.let { (taskId, rootTaskId, bounds) ->
                 if (freeformHiddenTasks.contains(taskId)) {
                     Handler(Looper.getMainLooper()).post {
@@ -1828,6 +1840,15 @@ class SidebarOverlayService : Service() {
                         if (taskInfo != null) {
                             val (taskId, rootTaskId, bounds) = taskInfo
                             Shizuku.newProcess(arrayOf("am", "task", "resizeable", "$taskId", "2"), null, null).waitFor()
+                            val requestedBounds = initialBounds
+                            val resizeProcess = Shizuku.newProcess(
+                                arrayOf("am", "task", "resize", "$taskId", "${requestedBounds.left}", "${requestedBounds.top}", "${requestedBounds.right}", "${requestedBounds.bottom}"),
+                                null, null
+                            )
+                            val resizeError = resizeProcess.errorStream.bufferedReader().readText()
+                            val resizeExit = resizeProcess.waitFor()
+                            Log.i(TAG, "Fuwari initial bounds taskId=$taskId bounds=$requestedBounds exit=$resizeExit stderr='$resizeError'")
+                            val actualBounds = findFreeformTaskBounds(taskId) ?: requestedBounds
                             runFreeformTaskCommand("pin", taskId)
                             Handler(Looper.getMainLooper()).post {
                                 freeformComponents[taskId] = component
@@ -1835,7 +1856,7 @@ class SidebarOverlayService : Service() {
                                 if (freeformHiddenTasks.contains(taskId)) {
                                     restoreMinimizedFreeformWindow(taskId)
                                 } else {
-                                    attachFreeformChrome(taskId, pkg, bounds)
+                                    attachFreeformChrome(taskId, pkg, actualBounds)
                                 }
                             }
                         } else {
