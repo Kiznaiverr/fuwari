@@ -2017,7 +2017,7 @@ class SidebarOverlayService : Service() {
                 val gone = mutableListOf<Int>()
                 val behind = mutableListOf<Int>()
                 for (id in ids) {
-                    val line = output.lines().firstOrNull { it.contains("taskId=$id ") || it.endsWith("taskId=$id") }
+                    val line = output.lines().firstOrNull { Regex("""taskId=$id\b""").containsMatchIn(it) }
                     if (line == null) gone.add(id)
                     else if (!line.contains("visible=false")) freeformBehindTasks.remove(id)
                     else if (freeformBehindTasks.add(id)) behind.add(id)
