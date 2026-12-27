@@ -51,8 +51,15 @@ object FreeformTaskCommand {
                 invoke(transaction, "reorder", token, true)
             }
         }
-        Class.forName("android.window.WindowOrganizer").getDeclaredConstructor().newInstance()
-            .let { invoke(it, "applyTransaction", transaction) }
+        val organizer = Class.forName("android.window.WindowOrganizer").getDeclaredConstructor().newInstance()
+        val beforeApply = android.os.SystemClock.elapsedRealtime()
+        Log.i("Fuwari", "applyTransaction start action=$action taskId=$taskId elapsedMs=$beforeApply")
+        try {
+            invoke(organizer, "applyTransaction", transaction)
+        } finally {
+            val afterApply = android.os.SystemClock.elapsedRealtime()
+            Log.i("Fuwari", "applyTransaction end action=$action taskId=$taskId elapsedMs=$afterApply durationMs=${afterApply - beforeApply}")
+        }
         println("Fuwari: action=$action taskId=$taskId applied")
     }
 }
