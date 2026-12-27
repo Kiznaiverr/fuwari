@@ -111,6 +111,7 @@ class SidebarOverlayService : Service() {
     private val freeformMinimizedBounds = mutableMapOf<Int, Rect>()
     private val freeformMinimizedIcons = mutableMapOf<Int, View>()
     private val freeformMinimizedIconParams = mutableMapOf<Int, WindowManager.LayoutParams>()
+    private val freeformMinimizedAppNames = mutableMapOf<Int, String>()
     private val freeformGhostViews = mutableMapOf<Int, View>()
     // Restores flags left on if the process died while a freeform window was open.
     private val restoreOnShizukuBinder = Shizuku.OnBinderReceivedListener {
@@ -1829,8 +1830,8 @@ class SidebarOverlayService : Service() {
         val process = Shizuku.newProcess(arrayOf("am", "stack", "list"), null, null)
         val output = process.inputStream.bufferedReader().readText()
         process.waitFor()
-        val line = output.lines().firstOrNull { Regex("""taskId=$taskId\\b""").containsMatchIn(it) } ?: return null
-        val match = Regex("""bounds=\\[(\\d+),(\\d+)\\]\\[(\\d+),(\\d+)\\]""").find(line) ?: return null
+        val line = output.lines().firstOrNull { Regex("""taskId=$taskId\b""").containsMatchIn(it) } ?: return null
+                val match = Regex("""bounds=\[(\d+),(\d+)\]\[(\d+),(\d+)\]""").find(line) ?: return null
         Rect(match.groupValues[1].toInt(), match.groupValues[2].toInt(), match.groupValues[3].toInt(), match.groupValues[4].toInt())
     } catch (e: Exception) {
         Log.w(TAG, "Could not read task bounds for $taskId: ${e.message}")
@@ -1839,7 +1840,7 @@ class SidebarOverlayService : Service() {
 
     private fun attachFreeformChrome(taskId: Int, pkg: String, bounds: Rect) {
         if (freeformTitles.containsKey(taskId)) return
-        val appName = try { packageManager.getApplicationLabel(
+        val appName = freeformMinimizedAppNames.remove(taskId) ?: try { packageManager.getApplicationLabel(
             packageManager.getApplicationInfo(pkg, 0)).toString() } catch (_: Exception) { pkg }
         val appIcon: Drawable? = try { packageManager.getApplicationIcon(pkg) } catch (_: Exception) { null }
         val titleH  = dp(44)
@@ -2102,9 +2103,15 @@ class SidebarOverlayService : Service() {
     }
 
     private fun minimizeFreeformWindow(taskId: Int) {
-        if (!freeformHiddenTasks.add(taskId)) return
         val bounds = freeformBounds[taskId]?.let(::Rect) ?: return
+        if (!freeformHiddenTasks.add(taskId)) return
         freeformMinimizedBounds[taskId] = bounds
+        freeformMinimizedAppNames[taskId] = freeformTitles[taskId]?.let { view ->
+            (view as? LinearLayout)?.let { bar ->
+                (0 until bar.childCount).mapNotNull { index -> bar.getChildAt(index) as? TextView }
+                    .firstOrNull { it.text.isNotBlank() }?.text?.toString()
+            }
+        } ?: "App"
         val iconSize = dp(56)
         val icon = FrameLayout(this).apply {
             background = GradientDrawable().apply {
@@ -2182,6 +2189,11 @@ class SidebarOverlayService : Service() {
                 freeformMinimizedBounds.remove(taskId)
                 val pkg = freeformComponents[taskId]?.substringBefore('/') ?: return@post
                 attachFreeformChrome(taskId, pkg, bounds)
+                val title = freeformMinimizedAppNames.remove(taskId) ?: return@post
+                freeformTitles[taskId]?.let { bar ->
+                    (0 until (bar as LinearLayout).childCount).mapNotNull { index -> bar.getChildAt(index) as? TextView }
+                        .firstOrNull { it.text.isNotBlank() }?.text = title
+                }
             }
         }
     }
@@ -2190,6 +2202,7 @@ class SidebarOverlayService : Service() {
         freeformMinimizedIcons.remove(taskId)?.let { runCatching { wm.removeView(it) } }
         freeformMinimizedIconParams.remove(taskId)
         freeformMinimizedBounds.remove(taskId)
+        freeformMinimizedAppNames.remove(taskId)
         freeformGhostViews.remove(taskId)?.let { runCatching { wm.removeView(it) } }
         freeformTitles.remove(taskId)?.let       { runCatching { wm.removeView(it) } }
         freeformResizes.remove(taskId)?.let      { runCatching { wm.removeView(it) } }
@@ -2200,9 +2213,11 @@ class SidebarOverlayService : Service() {
         freeformComponents.remove(taskId)
         freeformRootTasks.remove(taskId)
         freeformHiddenTasks.remove(taskId)
-        if (freeformTitles.isEmpty()) {
+        if (freeformTitles.isEmpty() && freeformHiddenTasks.isEmpty()) {
             chromePollHandler.removeCallbacks(chromePollRunnable)
             Thread { restoreFreeformSettings() }.start()
+        } else if (freeformTitles.isNotEmpty()) {
+            chromePollHandler.postDelayed(chromePollRunnable, 2000)
         }
     }
 
