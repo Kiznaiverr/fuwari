@@ -1,6 +1,6 @@
-# Sidebar
+# Fuwari
 
-An Android overlay sidebar for quick access to favorite apps. A pull-tab handle sits on the screen edge and opens a floating panel with quick controls and a grid of your chosen apps.
+Fuwari is based on [alkisstam/sidebar](https://github.com/alkisstam/sidebar), an MIT-licensed Android overlay sidebar for quick access to favorite apps. A pull-tab handle sits on the screen edge and opens a floating panel with quick controls and a grid of your chosen apps.
 
 ## Features
 

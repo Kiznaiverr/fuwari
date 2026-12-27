@@ -1,7 +1,7 @@
 {
   "expo": {
-    "name": "Floating Panel - Sidebar",
-    "slug": "FloatingPanel-Sidebar",
+    "name": "Fuwari",
+    "slug": "fuwari",
     "version": "2.0.0",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
@@ -20,7 +20,7 @@
       },
       "edgeToEdgeEnabled": true,
       "predictiveBackGestureEnabled": false,
-      "package": "com.alkisstam.sidebar"
+      "package": "dev.navierr.fuwari"
     },
     "web": {
       "output": "static",
