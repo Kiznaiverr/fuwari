@@ -19,9 +19,7 @@ object FreeformTaskCommand {
         val tasks = managerClass.getMethod("getTasks", Int::class.javaPrimitiveType).invoke(manager, 100) as List<*>
         val task = tasks.firstOrNull { it != null && it.javaClass.getField("taskId").getInt(it) == taskId }
             ?: error("Task not found: $taskId")
-        val configuration = task.javaClass.getField("configuration").get(task)
-        val windowConfiguration = configuration.javaClass.getMethod("getWindowConfiguration").invoke(configuration)
-        val windowingMode = windowConfiguration.javaClass.getMethod("getWindowingMode").invoke(windowConfiguration) as Int
+        val windowingMode = task.javaClass.getMethod("getWindowingMode").invoke(task) as Int
         require(windowingMode == 5) { "Task $taskId is not freeform (windowingMode=$windowingMode)" }
         Log.i("Fuwari", "taskId=$taskId windowingMode=$windowingMode")
         return task.javaClass.getField("token").get(task) ?: error("Task token unavailable: $taskId")
